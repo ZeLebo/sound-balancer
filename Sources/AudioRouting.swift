@@ -1,0 +1,316 @@
+import CoreAudio
+import Foundation
+import Synchronization
+
+struct SelectedApp: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let path: String
+
+    init?(_ url: URL) {
+        guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
+              id != Bundle.main.bundleIdentifier else { return nil }
+        self.id = id
+        name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        path = url.resolvingSymlinksInPath().path
+    }
+}
+
+struct AudioFailure: LocalizedError {
+    let operation: String
+    let status: OSStatus?
+
+    init(_ operation: String, _ status: OSStatus? = nil) {
+        self.operation = operation
+        self.status = status
+    }
+
+    var errorDescription: String? {
+        if let status { return "\(operation) (Core Audio \(status))" }
+        return operation
+    }
+}
+
+private func check(_ status: OSStatus, _ operation: String) throws {
+    guard status == noErr else { throw AudioFailure(operation, status) }
+}
+
+private func address(
+    _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope
+) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+}
+
+private func property<T>(
+    _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ initial: T,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) throws -> T {
+    var key = address(selector, scope)
+    var size = UInt32(MemoryLayout<T>.size)
+    var value = initial
+    let status = withUnsafeMutableBytes(of: &value) {
+        AudioObjectGetPropertyData(object, &key, 0, nil, &size, $0.baseAddress!)
+    }
+    try check(status, "Чтение свойства аудиоустройства")
+    return value
+}
+
+private func list(
+    _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) throws -> [AudioObjectID] {
+    var key = address(selector, scope)
+    var size: UInt32 = 0
+    try check(AudioObjectGetPropertyDataSize(object, &key, 0, nil, &size), "Размер списка Core Audio")
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    if ids.isEmpty { return [] }
+    let status = ids.withUnsafeMutableBytes {
+        AudioObjectGetPropertyData(object, &key, 0, nil, &size, $0.baseAddress!)
+    }
+    try check(status, "Чтение списка Core Audio")
+    return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+}
+
+private func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    let value = try? property(object, selector, nil as Unmanaged<CFString>?)
+    return value.map { $0.takeRetainedValue() as String }
+}
+
+struct Route: Equatable, Sendable {
+    let processes: [AudioObjectID]
+    let output: AudioObjectID
+    let rate: Double
+
+    static func find(for apps: [SelectedApp]) throws -> Route? {
+        if apps.isEmpty { return nil }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let processes = try list(system, kAudioHardwarePropertyProcessObjectList).filter { process in
+            guard let pid = try? property(process, kAudioProcessPropertyPID, pid_t(0)),
+                  pid > 0, pid != getpid() else { return false }
+            if let identifier = string(process, kAudioProcessPropertyBundleID),
+               apps.contains(where: { $0.id == identifier }) { return true }
+
+            // Electron and Chromium can render audio in a helper inside the selected bundle.
+            var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+            let executable = String(decoding: path.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+            return apps.contains { executable.hasPrefix($0.path + "/Contents/") }
+        }.sorted()
+        if processes.isEmpty { return nil }
+        let output = try property(system, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
+        guard output != 0 else { throw AudioFailure("Системный выход недоступен") }
+        let rate = try property(output, kAudioDevicePropertyNominalSampleRate, Float64(0))
+        guard rate.isFinite, (8_000...384_000).contains(rate) else {
+            throw AudioFailure("Частота системного выхода не поддерживается")
+        }
+        return Route(processes: processes, output: output, rate: rate)
+    }
+}
+
+private final class Renderer: @unchecked Sendable {
+    let levels = Atomic<UInt64>(0)
+    private let tapIndex: Int
+    private let outputLayout: [Int]
+    private let leveler: Leveler
+    private let pendingSettings = Mutex<AudioSettings?>(nil)
+    private let meterFrames: Int
+    private var inputPower = 0.0
+    private var outputPower = 0.0
+    private var framesMeasured = 0
+
+    init(tapIndex: Int, outputLayout: [Int], rate: Double, settings: AudioSettings) {
+        self.tapIndex = tapIndex
+        self.outputLayout = outputLayout
+        leveler = Leveler(rate: rate, settings: settings)
+        meterFrames = Int(rate / 8)
+    }
+
+    func render(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
+        if let update = pendingSettings.withLockIfAvailable({ state in
+            defer { state = nil }
+            return state
+        }) ?? nil {
+            leveler.configure(update)
+        }
+        let outputs = UnsafeMutableAudioBufferListPointer(output)
+        for buffer in outputs {
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+        }
+
+        let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        guard inputs.indices.contains(tapIndex), inputs[tapIndex].mNumberChannels == 2,
+              let source = inputs[tapIndex].mData?.assumingMemoryBound(to: Float.self),
+              !outputs.isEmpty, outputs[0].mNumberChannels == outputLayout[0],
+              let first = outputs[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+
+        let width = outputLayout[0]
+        var frames = min(Int(inputs[tapIndex].mDataByteSize) / 8, Int(outputs[0].mDataByteSize) / (4 * width))
+        var second: UnsafeMutablePointer<Float>?
+        if width == 1, outputLayout.count > 1, outputs.count > 1, outputs[1].mNumberChannels == 1 {
+            second = outputs[1].mData?.assumingMemoryBound(to: Float.self)
+            if second != nil { frames = min(frames, Int(outputs[1].mDataByteSize) / 4) }
+        }
+
+        for frame in 0..<frames {
+            let left = source[frame * 2]
+            let right = source[frame * 2 + 1]
+            let sample = leveler.process(left, right)
+            if width > 1 {
+                first[frame * width] = sample.x
+                first[frame * width + 1] = sample.y
+            } else if let second {
+                first[frame] = sample.x
+                second[frame] = sample.y
+            } else {
+                first[frame] = (sample.x + sample.y) * 0.5
+            }
+            if left.isFinite && right.isFinite {
+                inputPower += (Double(left) * Double(left) + Double(right) * Double(right)) * 0.5
+            }
+            if width > 1 || second != nil {
+                outputPower += (Double(sample.x) * Double(sample.x) + Double(sample.y) * Double(sample.y)) * 0.5
+            } else {
+                let mono = Double(first[frame])
+                outputPower += mono * mono
+            }
+        }
+        framesMeasured += frames
+        if framesMeasured >= meterFrames {
+            let inputBits = Float(inputPower / Double(framesMeasured)).bitPattern
+            let outputBits = Float(outputPower / Double(framesMeasured)).bitPattern
+            levels.store(UInt64(inputBits) << 32 | UInt64(outputBits), ordering: .relaxed)
+            inputPower = 0
+            outputPower = 0
+            framesMeasured = 0
+        }
+    }
+
+    func configure(_ settings: AudioSettings) {
+        pendingSettings.withLock { $0 = settings }
+    }
+}
+
+// Setup finishes before the route is handed to the menu. The audio thread only touches Renderer.
+final class AudioRouting: @unchecked Sendable {
+    private var tap: AudioObjectID = 0
+    private var device: AudioObjectID = 0
+    private var callback: AudioDeviceIOProcID?
+    private var started = false
+    private var renderer: Renderer?
+
+    var levels: (input: Float, output: Float) {
+        let packed = renderer?.levels.load(ordering: .relaxed) ?? 0
+        let input = Float(bitPattern: UInt32(truncatingIfNeeded: packed >> 32))
+        let output = Float(bitPattern: UInt32(truncatingIfNeeded: packed))
+        return (10 * log10(max(input, 1e-12)), 10 * log10(max(output, 1e-12)))
+    }
+
+    func configure(_ settings: AudioSettings) {
+        renderer?.configure(settings)
+    }
+
+    init(route: Route, settings: AudioSettings) throws {
+        do {
+            try start(route, settings)
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    deinit { stop() }
+
+    private func start(_ route: Route, _ settings: AudioSettings) throws {
+        try Task.checkCancellation()
+        guard let outputUID = string(route.output, kAudioDevicePropertyDeviceUID) else {
+            throw AudioFailure("Не удалось определить системный выход")
+        }
+        let physicalInputs = try list(route.output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+
+        let description = CATapDescription(stereoMixdownOfProcesses: route.processes)
+        description.name = "Sound Balancer"
+        description.isPrivate = true
+        description.muteBehavior = .mutedWhenTapped
+        try check(AudioHardwareCreateProcessTap(description, &tap), "Создание process tap")
+        guard let tapUID = string(tap, kAudioTapPropertyUID) else {
+            throw AudioFailure("Не удалось получить идентификатор process tap")
+        }
+        let composition: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Sound Balancer",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: tapUID, kAudioSubTapDriftCompensationKey: 1]],
+            kAudioAggregateDeviceIsPrivateKey: 1
+        ]
+        try check(AudioHardwareCreateAggregateDevice(composition as CFDictionary, &device), "Создание маршрута воспроизведения")
+
+        let inputs = try list(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+        let outputs = try list(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
+        guard inputs.count == physicalInputs.count + 1, let tapIndex = inputs.indices.last, !outputs.isEmpty else {
+            throw AudioFailure("Маршрут не содержит вход tap или системный выход")
+        }
+        let tapFormat = try property(inputs[tapIndex], kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())
+        let outputFormats = try outputs.map {
+            try property($0, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())
+        }
+        guard tapFormat.mChannelsPerFrame == 2, ([tapFormat] + outputFormats).allSatisfy({
+            $0.mFormatID == kAudioFormatLinearPCM && $0.mBitsPerChannel == 32
+                && $0.mFormatFlags & kAudioFormatFlagIsFloat != 0
+                && $0.mChannelsPerFrame > 0 && $0.mBytesPerFrame == 4 * $0.mChannelsPerFrame
+                && abs($0.mSampleRate - route.rate) < 1
+        }) else {
+            throw AudioFailure("Формат аудиоустройства не поддерживается")
+        }
+
+        let renderer = Renderer(
+            tapIndex: tapIndex, outputLayout: outputFormats.map { Int($0.mChannelsPerFrame) },
+            rate: route.rate, settings: settings
+        )
+        self.renderer = renderer
+        try check(AudioDeviceCreateIOProcIDWithBlock(&callback, device, nil) { _, input, _, output, _ in
+            renderer.render(input, output)
+        }, "Подключение обработки")
+        guard let callback else { throw AudioFailure("Core Audio не создал обработчик") }
+        try enableOnlyTap(callback, inputCount: inputs.count, tapIndex: tapIndex)
+        try Task.checkCancellation()
+        try check(AudioDeviceStart(device, callback), "Запуск захвата аудио. Проверьте разрешение macOS")
+        started = true
+        try Task.checkCancellation()
+    }
+
+    private func enableOnlyTap(_ callback: AudioDeviceIOProcID, inputCount: Int, tapIndex: Int) throws {
+        // The aggregate appends tap streams after physical inputs. Disable every physical input.
+        if inputCount == 1 { return }
+        let offset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!
+        let size = offset + inputCount * MemoryLayout<UInt32>.stride
+        let usage = UnsafeMutableRawPointer.allocate(
+            byteCount: size, alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment
+        )
+        defer { usage.deallocate() }
+        usage.initializeMemory(as: UInt8.self, repeating: 0, count: size)
+        usage.storeBytes(of: unsafeBitCast(callback, to: UnsafeMutableRawPointer.self), as: UnsafeMutableRawPointer.self)
+        usage.storeBytes(of: UInt32(inputCount), toByteOffset: MemoryLayout<UnsafeMutableRawPointer>.size, as: UInt32.self)
+        usage.storeBytes(of: UInt32(1), toByteOffset: offset + tapIndex * MemoryLayout<UInt32>.stride, as: UInt32.self)
+        var key = address(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput)
+        try check(AudioObjectSetPropertyData(device, &key, 0, nil, UInt32(size), usage), "Отключение физических входов")
+    }
+
+    private func stop() {
+        if let callback {
+            if started { AudioDeviceStop(device, callback) }
+            AudioDeviceDestroyIOProcID(device, callback)
+            self.callback = nil
+        }
+        if device != 0 {
+            AudioHardwareDestroyAggregateDevice(device)
+            device = 0
+        }
+        if tap != 0 {
+            AudioHardwareDestroyProcessTap(tap)
+            tap = 0
+        }
+    }
+}

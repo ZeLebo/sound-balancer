@@ -1,0 +1,16 @@
+*
+!/.gitignore
+!/README.md
+!/Info.plist
+!/build.sh
+!/install.sh
+!/package.sh
+!/Sources/
+/Sources/*
+!/Sources/*.swift
+!/Tests/
+/Tests/*
+!/Tests/*.swift
+!/docs/
+/docs/*
+!/docs/*.png
