@@ -1,56 +1,63 @@
 # Sound Balancer
 
-Утилита для строки меню macOS, которая выравнивает звук выбранных приложений. Она помогает слышать тихий диалог после громкой сцены и сохранять умеренный перепад громкости при просмотре видео, прослушивании музыки и в играх.
+English · [Русский](README.ru.md)
 
-| Регулировка звука | Выбор приложения |
+Sound Balancer is a macOS menu bar app that levels audio from selected apps or the whole system. It can lift quiet dialogue after a loud scene, smooth out music, or reduce sudden spikes in games.
+
+| Audio processing | App picker |
 | --- | --- |
-| ![Меню Sound Balancer с пресетом и четырьмя слайдерами](docs/menu.png) | ![Список приложений и поле поиска](docs/app-picker.png) |
+| ![Sound Balancer menu with a preset and four sliders](docs/menu.png) | ![App picker and search field](docs/app-picker.png) |
 
-## Установка
+## Install
 
-Требуется macOS 15 или новее. Универсальная сборка поддерживает Apple Silicon и Intel.
+Requires macOS 15 or later. The universal build supports Apple Silicon and Intel.
 
-[Скачать ZIP и контрольную сумму](https://github.com/ZeLebo/sound-balancer/releases/latest)
+[Download the ZIP and checksum](https://github.com/ZeLebo/sound-balancer/releases/latest)
 
-Установка в `~/Applications` без `sudo`. Скрипт сверяет SHA-256 архива и проверяет подпись приложения. Его можно [прочитать перед запуском](https://github.com/ZeLebo/sound-balancer/blob/v0.2.1/install.sh).
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.1/install.sh | sh
-```
-
-Откройте Sound Balancer из `~/Applications`. При первом захвате macOS предложит разрешить запись системного аудио. Публичный ZIP имеет ad-hoc-подпись и не нотарифицирован Apple. Для ZIP, скачанного через браузер, macOS может запросить подтверждение запуска в «Конфиденциальность и безопасность». При обновлении ad-hoc-сборки запрос на захват может появиться снова. [Как macOS проверяет загруженные приложения](https://support.apple.com/102445)
-
-### Удаление
-
-Выйдите из Sound Balancer через его меню. Команда перемещает приложение из `~/Applications` в Корзину и сохраняет настройки.
+Install to `~/Applications` without `sudo`. The script checks the ZIP's SHA-256 and verifies the app's code signature. [Read the installer before running it](https://github.com/ZeLebo/sound-balancer/blob/v0.2.2/install.sh).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.1/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh
 ```
 
-## Использование
+Open Sound Balancer from `~/Applications`. macOS asks for permission when the app first captures audio. The public build is ad hoc signed. Apple notarization is unavailable for that signature. For a ZIP downloaded through a browser, macOS may require first-launch approval in Privacy & Security. It may also ask for audio capture permission again after an update. [How macOS checks downloaded apps](https://support.apple.com/102445)
 
-1. Нажмите значок звуковой волны в строке меню.
-2. Нажмите «Добавить…» и выберите приложение. В поиске можно указать название или полный путь к `.app`.
-3. Запустите воспроизведение и выберите пресет. В меню появятся входной и выходной уровни RMS.
+### Uninstall
 
-«Пауза» возвращает исходное воспроизведение. Список приложений и настройки хранятся на Mac. Core Audio process tap передаёт приложению стереомикс выбранных процессов. Звук обрабатывается в памяти и воспроизводится через системный выход. [Документация Apple о process taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
+Quit Sound Balancer from its menu. This command moves the copy in `~/Applications` to the Trash and keeps your preferences.
 
-### Пресеты
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh -s -- uninstall
+```
 
-| Пресет | Перепад | Attack | Hold | Release |
+## Use Sound Balancer
+
+1. Click the waveform icon in the menu bar.
+2. Choose **Selected apps** and add sources by name or `.app` path. Choose **System audio** to process all audio without maintaining a list.
+3. Start playback and choose a preset. The live meters show input and output in dBFS RMS, plus the difference in dB.
+
+Core Audio combines the sources in the selected mode into one stereo mix. One gain control applies to that mix, so music and voices on a call both affect the measured level. To level music on its own during a call, use **Selected apps** and keep the meeting app outside the list. Processing happens in memory, and the result plays through the system output. **Pause** restores the original playback. [Apple's process tap documentation](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
+
+The menu bar icon shows + when audio is boosted and − when it is reduced. A crossed-out waveform indicates pause.
+
+The interface follows the macOS app language. English and Russian are available.
+
+### Presets
+
+| Preset | Dynamic range | Attack | Hold | Release |
 | --- | ---: | ---: | ---: | ---: |
-| Фильмы / YouTube | 6 дБ | 15 мс | 20 мс | 50 мс |
-| Музыка | 10 дБ | 90 мс | 100 мс | 550 мс |
-| Игры | 8 дБ | 10 мс | 50 мс | 110 мс |
+| General | 8 dB | 60 ms | 30 ms | 100 ms |
+| Movies / YouTube | 6 dB | 15 ms | 20 ms | 50 ms |
+| Music | 10 dB | 90 ms | 100 ms | 550 ms |
+| Games | 8 dB | 10 ms | 50 ms | 110 ms |
 
-«Фильмы / YouTube» быстрее возвращает усиление перед тихим диалогом. «Музыка» оставляет больший перепад и плавнее реагирует на удары. «Игры» быстрее приглушает резкие эффекты. Пресеты применяются сразу. Для ручных изменений используйте слайдеры или числовые поля и нажмите «Применить».
+**General** is the default for new setups. It works for mixed speech and music, with slower attenuation for beats and quick recovery for quiet dialogue. **Movies / YouTube** recovers gain faster for quiet dialogue. **Music** preserves more dynamics and smooths gain changes around beats. **Games** attenuates sudden effects faster. Presets take effect immediately. To change individual settings, use the sliders or number fields and click **Apply**.
 
-«Перепад» задаёт, во сколько децибел сжимается исходный перепад в 36 дБ. По умолчанию цели для установившегося сигнала лежат между −24 и −16 dBFS RMS. Границы действуют в пределах доступного усиления, а на смене сцен фактический уровень может кратковременно выйти за них. Пики ограничены на −1 dBFS.
+The dynamic range setting determines how tightly a 36 dB input spread is compressed. The default target for steady audio is −24 to −16 dBFS RMS, within the available gain. Brief transitions can leave that range. A separate limiter caps sample peaks at −1 dBFS.
 
-## Сборка и тесты
+## Build and test
 
-Нужны Xcode Command Line Tools со Swift 6.
+Install Xcode Command Line Tools with Swift 6.
 
 ```sh
 ./package.sh
@@ -58,4 +65,4 @@ swiftc -O -module-cache-path .build/modules Sources/Leveler.swift Tests/LevelerC
 .build/leveler-checks
 ```
 
-`package.sh` складывает универсальный ZIP и SHA-256 в `dist/release/`. Для сборки со своей подписью запустите `SIGNING_IDENTITY='имя сертификата' ./build.sh`. Если используете локальный сертификат, сохраняйте тот же bundle ID и ключ подписи для будущих обновлений. [Как macOS определяет идентичность кода](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+`package.sh` puts the universal ZIP and checksum in `dist/release/` and the ad hoc app in `dist/public/`. To build with your own signing identity, run `SIGNING_IDENTITY='certificate name' ./build.sh`. Keep the same bundle ID and signing key for updates that should retain the app's identity. [How macOS identifies signed code](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
