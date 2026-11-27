@@ -1,6 +1,7 @@
 *
 !/.gitignore
 !/README.md
+!/README.ru.md
 !/Info.plist
 !/build.sh
 !/install.sh
@@ -14,3 +15,10 @@
 !/docs/
 /docs/*
 !/docs/*.png
+!/Resources/
+/Resources/*
+!/Resources/en.lproj/
+!/Resources/ru.lproj/
+/Resources/*.lproj/*
+!/Resources/en.lproj/*.strings
+!/Resources/ru.lproj/*.strings

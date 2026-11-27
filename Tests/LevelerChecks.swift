@@ -37,19 +37,22 @@ enum LevelerChecks {
         let previous = Leveler(rate: rate, settings: AudioSettings(attack: 100, hold: 500, release: 1500))
         let film = Leveler(rate: rate, settings: settings)
         let music = Leveler(rate: rate, settings: AudioPreset.music.apply(to: settings))
-        for leveler in [previous, film, music] {
+        let general = Leveler(rate: rate, settings: AudioPreset.general.apply(to: settings))
+        for leveler in [previous, film, music, general] {
             _ = render(leveler, db: -6, seconds: 2)
             _ = render(leveler, db: -42, seconds: 0.15)
         }
         let oldDialogue = render(previous, db: -42, seconds: 0.05)
         let filmDialogue = render(film, db: -42, seconds: 0.05)
         let musicDialogue = render(music, db: -42, seconds: 0.05)
+        let generalDialogue = render(general, db: -42, seconds: 0.05)
         precondition(filmDialogue > -27 && filmDialogue > oldDialogue + 20)
         precondition(musicDialogue < filmDialogue - 6)
+        precondition(generalDialogue > musicDialogue + 5 && generalDialogue < filmDialogue)
         _ = render(film, db: -42, seconds: 0.05)
         precondition(render(film, db: -42, seconds: 0.05) >= settings.minimum)
-        print(String(format: "Quiet scene, 150–200 ms: old timings %.1f, Film %.1f, Music %.1f dBFS",
-                     oldDialogue, filmDialogue, musicDialogue))
+        print(String(format: "Quiet scene, 150–200 ms: old timings %.1f, Film %.1f, General %.1f, Music %.1f dBFS",
+                     oldDialogue, filmDialogue, generalDialogue, musicDialogue))
 
         var narrow = settings
         narrow.minimum = -31

@@ -17,13 +17,16 @@ struct AudioSettings: Codable, Equatable {
 }
 
 enum AudioPreset: String, CaseIterable {
-    case film = "Фильмы / YouTube"
-    case music = "Музыка"
-    case games = "Игры"
+    case general = "General"
+    case film = "Movies / YouTube"
+    case music = "Music"
+    case games = "Games"
 
     func apply(to settings: AudioSettings) -> AudioSettings {
         var result = settings
         switch self {
+        case .general:
+            (result.range, result.attack, result.hold, result.release) = (8, 60, 30, 100)
         case .film:
             result = AudioSettings(minimum: settings.minimum, maximum: settings.maximum)
         case .music:

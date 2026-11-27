@@ -1,16 +1,38 @@
 import AppKit
 import SwiftUI
 
+private enum MenuBarAdjustment {
+    case neutral, boosting, reducing
+
+    var symbol: String {
+        switch self {
+        case .neutral: "waveform"
+        case .boosting: "waveform.badge.plus"
+        case .reducing: "waveform.badge.minus"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .neutral: "Sound Balancer"
+        case .boosting: localized("Sound Balancer, boosting audio")
+        case .reducing: localized("Sound Balancer, reducing audio")
+        }
+    }
+}
+
 @MainActor
 private final class Balancer: ObservableObject {
     @Published private(set) var selected: [SelectedApp]
     @Published private(set) var settings: AudioSettings
     @Published private(set) var enabled: Bool
-    @Published private(set) var status = "Ожидание"
-    @Published private(set) var meter = ""
+    @Published private(set) var scope: AudioScope
+    @Published private(set) var status = localized("Waiting")
+    @Published private(set) var meter: AudioLevels?
+    @Published private(set) var adjustment: MenuBarAdjustment = .neutral
 
     private let defaults = UserDefaults.standard
-    private var timer: Timer?
+    private var smoothedChange: Float = 0
     private var routing: AudioRouting?
     private var route: Route?
     private var startup: Task<Void, Never>?
@@ -21,19 +43,30 @@ private final class Balancer: ObservableObject {
         let prefs = UserDefaults.standard
         selected = prefs.data(forKey: "selectedApps").flatMap { try? JSONDecoder().decode([SelectedApp].self, from: $0) } ?? []
         let saved = prefs.data(forKey: "settings").flatMap { try? JSONDecoder().decode(AudioSettings.self, from: $0) }
-        settings = saved.flatMap { $0.valid ? $0 : nil } ?? AudioSettings()
+        settings = saved.flatMap { $0.valid ? $0 : nil } ?? AudioPreset.general.apply(to: AudioSettings())
         enabled = prefs.object(forKey: "enabled") as? Bool ?? true
+        scope = prefs.string(forKey: "audioScope").flatMap(AudioScope.init(rawValue:)) ?? .selected
 
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let routeTimer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        let meterTimer = Timer(timeInterval: 0.125, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshMeter() }
+        }
+        RunLoop.main.add(routeTimer, forMode: .common)
+        RunLoop.main.add(meterTimer, forMode: .common)
     }
 
     func toggleProcessing() {
         enabled.toggle()
         defaults.set(enabled, forKey: "enabled")
+        refreshImmediately()
+    }
+
+    func setScope(_ scope: AudioScope) {
+        guard self.scope != scope else { return }
+        self.scope = scope
+        defaults.set(scope.rawValue, forKey: "audioScope")
         refreshImmediately()
     }
 
@@ -68,31 +101,46 @@ private final class Balancer: ObservableObject {
 
     private func refresh() {
         do {
-            let desiredRoute = enabled ? try Route.find(for: selected) : nil
+            let desiredRoute = enabled ? try Route.find(for: selected, scope: scope) : nil
             if desiredRoute != route {
                 resetRoute()
                 route = desiredRoute
                 retryAt = .distantPast
             }
             guard let route = desiredRoute else {
-                status = !enabled ? "Пауза" : selected.isEmpty ? "Добавьте приложение" : "Ожидание звука от выбранных приложений"
-                meter = ""
+                status = !enabled ? localized("Pause") : selected.isEmpty ? localized("Add an app to get started") : localized("Waiting for an audio process")
                 return
             }
             if routing == nil, startup == nil, Date() >= retryAt {
                 start(route)
             }
-            if let routing {
-                let levels = routing.levels
-                status = levels.input > -110 ? "Обработка включена" : "Tap активен · ожидание сигнала"
-                meter = levels.input > -110 || levels.output > -110
-                    ? String(format: "%.1f → %.1f dBFS RMS", levels.input, levels.output) : ""
-            }
+            refreshMeter()
         } catch {
             resetRoute()
             status = error.localizedDescription
-            meter = ""
         }
+    }
+
+    private func refreshMeter() {
+        guard let routing else { return }
+        let levels = routing.levels
+        if meter != levels { meter = levels }
+        updateAdjustment(levels.change)
+        let nextStatus = levels.hasSignal ? localized("Processing audio") : localized("Connected · no signal")
+        if status != nextStatus { status = nextStatus }
+    }
+
+    private func updateAdjustment(_ change: Float?) {
+        smoothedChange = change.map { smoothedChange * 0.75 + $0 * 0.25 } ?? 0
+        let next: MenuBarAdjustment
+        if smoothedChange >= (adjustment == .boosting ? 0.5 : 1) {
+            next = .boosting
+        } else if smoothedChange <= (adjustment == .reducing ? -0.5 : -1) {
+            next = .reducing
+        } else {
+            next = .neutral
+        }
+        if adjustment != next { adjustment = next }
     }
 
     private func resetRoute() {
@@ -101,13 +149,14 @@ private final class Balancer: ObservableObject {
         attempt = nil
         routing = nil
         route = nil
+        meter = nil
+        updateAdjustment(nil)
     }
 
     private func start(_ route: Route) {
         let request = UUID()
         attempt = request
-        meter = ""
-        status = "Подключение Core Audio"
+        status = localized("Connecting to Core Audio")
         let initialSettings = settings
         startup = Task.detached { [weak self] in
             // Core Audio can wait for the system consent dialog during IOProc creation.
@@ -137,16 +186,60 @@ struct SoundBalancer: App {
     @StateObject private var balancer = Balancer()
 
     var body: some Scene {
-        MenuBarExtra("Sound Balancer", systemImage: "waveform") {
+        MenuBarExtra {
             BalancerMenu(balancer: balancer)
+        } label: {
+            Image(systemName: balancer.enabled ? balancer.adjustment.symbol : "waveform.slash")
+                .accessibilityLabel(balancer.enabled ? balancer.adjustment.accessibilityLabel : localized("Sound Balancer, paused"))
         }
         .menuBarExtraStyle(.window)
     }
 }
 
+private struct AudioScopePicker: NSViewRepresentable {
+    @Binding var scope: AudioScope
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: [localized("Selected apps"), localized("System audio")],
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.changeScope(_:))
+        )
+        control.segmentDistribution = .fillEqually
+        control.setAccessibilityLabel(localized("Audio source"))
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.scope = $scope
+        control.selectedSegment = scope == .selected ? 0 : 1
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        let intrinsic = nsView.intrinsicContentSize
+        guard let width = proposal.width, width.isFinite else { return intrinsic }
+        return CGSize(width: width, height: intrinsic.height)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(scope: $scope) }
+
+    final class Coordinator: NSObject {
+        var scope: Binding<AudioScope>
+
+        init(scope: Binding<AudioScope>) {
+            self.scope = scope
+        }
+
+        @MainActor @objc func changeScope(_ sender: NSSegmentedControl) {
+            scope.wrappedValue = sender.selectedSegment == 0 ? .selected : .system
+        }
+    }
+}
+
 @MainActor
 private final class MenuEditor: ObservableObject {
-    @Published var draft = AudioSettings()
+    @Published var draft = AudioPreset.general.apply(to: AudioSettings())
     @Published var adding = false
     @Published var query = ""
     @Published var candidates: [SelectedApp] = []
@@ -161,99 +254,102 @@ private struct BalancerMenu: View {
             HStack {
                 Text("Sound Balancer").font(.headline)
                 Spacer()
-                Button(balancer.enabled ? "Пауза" : "Включить", action: balancer.toggleProcessing)
+                Button(balancer.enabled ? localized("Pause") : localized("Resume"), action: balancer.toggleProcessing)
             }
             Text(balancer.status).font(.callout).foregroundStyle(.secondary)
-            if !balancer.meter.isEmpty {
-                Text(balancer.meter).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            liveLevels
 
             Divider()
             HStack {
-                Text("Приложения").font(.subheadline.bold())
+                Text(localized("Processing")).font(.subheadline.bold())
                 Spacer()
-                Button(editor.adding ? "Закрыть" : "Добавить…") {
-                    editor.adding.toggle()
-                    editor.query = ""
-                    if editor.adding { editor.candidates = installedApps() }
-                }
-            }
-
-            if balancer.selected.count > 4 {
-                ScrollView {
-                    selectedRows
-                }
-                .frame(height: 108)
-            } else if !balancer.selected.isEmpty {
-                selectedRows
-            }
-
-            if editor.adding {
-                TextField("Название или путь к .app", text: $editor.query)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(matches) { app in
-                            Button {
-                                balancer.add(app)
-                                editor.adding = false
-                            } label: {
-                                appLabel(app).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        if matches.isEmpty {
-                            Text("Приложения не найдены").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(height: 118)
-            }
-
-            Divider()
-            HStack {
-                Text("Обработка").font(.subheadline.bold())
-                Spacer()
-                Menu(currentPreset?.rawValue ?? "Свои настройки") {
+                Menu(currentPreset.map { localized($0.rawValue) } ?? localized("Custom")) {
                     ForEach(AudioPreset.allCases, id: \.self) { preset in
                         Button {
                             balancer.apply(preset.apply(to: balancer.settings))
                             editor.draft = preset.apply(to: editor.draft)
                         } label: {
                             if currentPreset == preset {
-                                Label(preset.rawValue, systemImage: "checkmark")
+                                Label(localized(preset.rawValue), systemImage: "checkmark")
                             } else {
-                                Text(preset.rawValue)
+                                Text(localized(preset.rawValue))
                             }
                         }
                     }
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .accessibilityLabel("Пресет обработки")
-                .accessibilityValue(currentPreset?.rawValue ?? "Свои настройки")
+                .accessibilityLabel(localized("Processing preset"))
+                .accessibilityValue(currentPreset.map { localized($0.rawValue) } ?? localized("Custom"))
             }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
-                slider("Перепад, дБ", value: $editor.draft.range, bounds: 3...12)
-                slider("Attack, мс", value: $editor.draft.attack, bounds: 5...2000, time: true)
-                slider("Hold, мс", value: $editor.draft.hold, bounds: 0...10000, time: true)
-                slider("Release, мс", value: $editor.draft.release, bounds: 50...10000, time: true)
+                slider(localized("Range, dB"), value: $editor.draft.range, bounds: 3...12)
+                slider(localized("Attack, ms"), value: $editor.draft.attack, bounds: 5...2000, time: true)
+                slider(localized("Hold, ms"), value: $editor.draft.hold, bounds: 0...10000, time: true)
+                slider(localized("Release, ms"), value: $editor.draft.release, bounds: 50...10000, time: true)
                 GridRow {
-                    Text("Мин. уровень RMS, dBFS").gridCellColumns(2)
-                    field("Мин. уровень RMS, dBFS", value: $editor.draft.minimum, bounds: -60...0)
+                    Text(localized("Minimum RMS, dBFS")).gridCellColumns(2)
+                    field(localized("Minimum RMS, dBFS"), value: $editor.draft.minimum, bounds: -60...0)
                 }
                 GridRow {
-                    Text("Макс. уровень RMS, dBFS").gridCellColumns(2)
-                    field("Макс. уровень RMS, dBFS", value: $editor.draft.maximum, bounds: -60...0)
+                    Text(localized("Maximum RMS, dBFS")).gridCellColumns(2)
+                    field(localized("Maximum RMS, dBFS"), value: $editor.draft.maximum, bounds: -60...0)
                 }
             }
             if !editor.draft.valid {
-                Text("Проверьте допустимые значения. Минимум должен быть ниже максимума.")
+                Text(localized("Use values within the allowed range. The minimum must be below the maximum."))
                     .font(.caption).foregroundStyle(.red)
             }
+            Divider()
+            AudioScopePicker(scope: Binding(get: { balancer.scope }, set: {
+                editor.adding = false
+                balancer.setScope($0)
+            }))
+            if balancer.scope == .selected {
+                HStack {
+                    Text(localized("Applications")).font(.subheadline.bold())
+                    Spacer()
+                    Button(editor.adding ? localized("Close") : localized("Add…")) {
+                        editor.adding.toggle()
+                        editor.query = ""
+                        if editor.adding { editor.candidates = installedApps() }
+                    }
+                }
+
+                if balancer.selected.count > 4 {
+                    ScrollView {
+                        selectedRows
+                    }
+                    .frame(height: 108)
+                } else if !balancer.selected.isEmpty {
+                    selectedRows
+                }
+                if editor.adding {
+                    TextField(localized("Name or path to .app"), text: $editor.query)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(matches) { app in
+                                Button {
+                                    balancer.add(app)
+                                    editor.adding = false
+                                } label: {
+                                    appLabel(app).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            if matches.isEmpty {
+                                Text(localized("No apps found")).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .frame(height: 118)
+                }
+            }
+
             HStack {
-                Button("Выйти") { NSApp.terminate(nil) }
+                Button(localized("Quit")) { NSApp.terminate(nil) }
                 Spacer()
-                Button("Применить") { balancer.apply(editor.draft) }
+                Button(localized("Apply")) { balancer.apply(editor.draft) }
                     .disabled(!editor.draft.valid || editor.draft == balancer.settings)
             }
         }
@@ -264,6 +360,44 @@ private struct BalancerMenu: View {
 
     private var currentPreset: AudioPreset? {
         AudioPreset.allCases.first { $0.apply(to: editor.draft) == editor.draft }
+    }
+
+    private var liveLevels: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(localized("Levels · dBFS RMS"))
+                Spacer()
+                if let change = balancer.meter?.change {
+                    Text(String(format: localized("Change %@ dB"), String(format: "%+.1f", change))).monospacedDigit()
+                }
+            }
+            .foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
+                meterRow(localized("Input"), level: balancer.meter?.input, color: .secondary)
+                meterRow(localized("Output"), level: balancer.meter?.output, color: .accentColor)
+            }
+        }
+        .font(.caption)
+    }
+
+    private func meterRow(_ label: String, level: Float?, color: Color) -> some View {
+        let value = level ?? -.infinity
+        let position = Double(min(1, max(0, (value + 60) / 60)))
+        return GridRow {
+            Text(label)
+            Capsule()
+                .fill(.secondary.opacity(0.2))
+                .overlay(alignment: .leading) {
+                    GeometryReader { geometry in
+                        Capsule().fill(color).frame(width: geometry.size.width * position)
+                    }
+                }
+                .frame(height: 5)
+                .accessibilityHidden(true)
+            Text(value > -110 ? String(format: "%.1f", value) : "—")
+                .monospacedDigit()
+                .frame(minWidth: 40, alignment: .trailing)
+        }
     }
 
     private var selectedRows: some View {
@@ -278,7 +412,7 @@ private struct BalancerMenu: View {
                         Image(systemName: "minus.circle")
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Удалить \(app.name)")
+                    .accessibilityLabel(String(format: localized("Remove %@"), app.name))
                 }
                 .frame(height: 24)
             }
@@ -310,7 +444,7 @@ private struct BalancerMenu: View {
             .labelsHidden()
             .multilineTextAlignment(.trailing)
             .frame(width: 62)
-            .help("Допустимые значения: \(bounds.lowerBound)…\(bounds.upperBound)")
+            .help(String(format: localized("Allowed range %@–%@"), bounds.lowerBound.formatted(), bounds.upperBound.formatted()))
     }
 
     private func appLabel(_ app: SelectedApp) -> some View {

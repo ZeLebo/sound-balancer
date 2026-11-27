@@ -9,6 +9,12 @@ app="$stage/Sound Balancer.app"
 destination="dist/Sound Balancer.app"
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources"
+for language in en ru; do
+    target="$app/Contents/Resources/$language.lproj"
+    mkdir -p "$target"
+    cp Resources/"$language.lproj/"*.strings "$target/"
+done
 export MACOSX_DEPLOYMENT_TARGET
 MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' Info.plist)
 if [ "${PUBLIC_BUILD:-0}" = 1 ]; then
