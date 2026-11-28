@@ -159,6 +159,16 @@ struct AudioLevels: Equatable {
     let output: Float
     var hasSignal: Bool { max(input, output) > -110 }
     var change: Float? { min(input, output) > -110 ? output - input : nil }
+
+    static func combined(_ levels: [AudioLevels]) -> AudioLevels? {
+        if levels.count < 2 { return levels.first }
+        // Summing powers shows activity across routes without reading back the device output.
+        func total(_ path: KeyPath<AudioLevels, Float>) -> Float {
+            let power = levels.reduce(0) { $0 + pow(10, $1[keyPath: path] / 10) }
+            return 10 * log10(max(power, 1e-12))
+        }
+        return AudioLevels(input: total(\.input), output: total(\.output))
+    }
 }
 
 struct TapStreamFormat {
@@ -195,22 +205,24 @@ struct TapStreamFormat {
 
 private final class Renderer: @unchecked Sendable {
     let levels = Atomic<UInt64>(0)
+    let spectrum: OutputSpectrum?
     private let tapIndex: Int
     private let inputChannels: Int
     private let outputLayout: [Int]
-    private let leveler: Leveler
-    private let pendingSettings = Mutex<AudioSettings?>(nil)
+    private let processor: AudioProcessor
+    private let pendingSettings = Mutex<ProcessingSettings?>(nil)
     private let meterFrames: Int
     private var inputPower = 0.0
     private var outputPower = 0.0
     private var framesMeasured = 0
 
-    init(tapIndex: Int, outputLayout: [Int], format: TapStreamFormat, settings: AudioSettings) {
+    init(tapIndex: Int, outputLayout: [Int], format: TapStreamFormat, settings: ProcessingSettings) {
         self.tapIndex = tapIndex
         inputChannels = format.channels
         self.outputLayout = outputLayout
-        leveler = Leveler(rate: format.sampleRate, settings: settings)
+        processor = AudioProcessor(rate: format.sampleRate, settings: settings)
         meterFrames = Int(format.sampleRate / 8)
+        spectrum = OutputSpectrum(rate: format.sampleRate)
     }
 
     func render(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
@@ -218,7 +230,7 @@ private final class Renderer: @unchecked Sendable {
             defer { state = nil }
             return state
         }) ?? nil {
-            leveler.configure(update)
+            processor.configure(update)
         }
         let outputs = UnsafeMutableAudioBufferListPointer(output)
         for buffer in outputs {
@@ -231,6 +243,7 @@ private final class Renderer: @unchecked Sendable {
               !outputs.isEmpty, outputs[0].mNumberChannels == outputLayout[0],
               let first = outputs[0].mData?.assumingMemoryBound(to: Float.self) else {
             levels.store(0, ordering: .relaxed)
+            spectrum?.reset()
             return
         }
 
@@ -243,11 +256,13 @@ private final class Renderer: @unchecked Sendable {
             if second != nil { frames = min(frames, Int(outputs[1].mDataByteSize) / 4) }
         }
 
+        let analyzer = spectrum.flatMap { $0.enabled.load(ordering: .relaxed) ? $0 : nil }
+        if analyzer == nil { spectrum?.reset() }
         for frame in 0..<frames {
             let start = frame * inputChannels
             let left = source[start]
             let right = source[start + inputChannels - 1]
-            let sample = leveler.process(left, right)
+            let sample = processor.process(left, right)
             if width > 1 {
                 first[frame * width] = sample.x
                 first[frame * width + 1] = sample.y
@@ -262,9 +277,11 @@ private final class Renderer: @unchecked Sendable {
             }
             if width > 1 || second != nil {
                 outputPower += (Double(sample.x) * Double(sample.x) + Double(sample.y) * Double(sample.y)) * 0.5
+                analyzer?.append(sample)
             } else {
                 let mono = Double(first[frame])
                 outputPower += mono * mono
+                analyzer?.append(SIMD2(repeating: first[frame]))
             }
         }
         framesMeasured += frames
@@ -278,7 +295,7 @@ private final class Renderer: @unchecked Sendable {
         }
     }
 
-    func configure(_ settings: AudioSettings) {
+    func configure(_ settings: ProcessingSettings) {
         pendingSettings.withLock { $0 = settings }
     }
 }
@@ -298,11 +315,17 @@ final class AudioRouting: @unchecked Sendable {
         return AudioLevels(input: 10 * log10(max(input, 1e-12)), output: 10 * log10(max(output, 1e-12)))
     }
 
-    func configure(_ settings: AudioSettings) {
+    func configure(_ settings: ProcessingSettings) {
         renderer?.configure(settings)
     }
 
-    init(route: Route, settings: AudioSettings) throws {
+    var spectrumPowers: [Float] { renderer?.spectrum?.powers ?? [] }
+
+    func setSpectrumEnabled(_ enabled: Bool) {
+        renderer?.spectrum?.setEnabled(enabled)
+    }
+
+    init(route: Route, settings: ProcessingSettings) throws {
         do {
             try start(route, settings)
         } catch {
@@ -313,7 +336,7 @@ final class AudioRouting: @unchecked Sendable {
 
     deinit { stop() }
 
-    private func start(_ route: Route, _ settings: AudioSettings) throws {
+    private func start(_ route: Route, _ settings: ProcessingSettings) throws {
         try Task.checkCancellation()
         guard let outputUID = string(route.output, kAudioDevicePropertyDeviceUID) else {
             throw AudioFailure("Could not identify the system output")
@@ -337,7 +360,7 @@ final class AudioRouting: @unchecked Sendable {
         }
     }
 
-    private func connect(_ description: CATapDescription, route: Route, outputUID: String, settings: AudioSettings) throws {
+    private func connect(_ description: CATapDescription, route: Route, outputUID: String, settings: ProcessingSettings) throws {
         try Task.checkCancellation()
         let physicalInputs = try list(route.output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
         description.name = "Sound Balancer"

@@ -85,6 +85,21 @@ final class Leveler {
         holdRemaining = min(holdRemaining, holdSamples)
     }
 
+    func reset() {
+        for index in delay.indices { delay[index] = .zero }
+        for index in powerWindow.indices { powerWindow[index] = 0 }
+        position = 0
+        frame = 0
+        head = 0
+        tail = 0
+        holdRemaining = 0
+        silentSamples = 0
+        energy = 0
+        powerPosition = 0
+        gainDB = 0
+        limiterGain = 1
+    }
+
     func process(_ left: Float, _ right: Float) -> SIMD2<Float> {
         let input = SIMD2(left.isFinite ? Double(left) : 0, right.isFinite ? Double(right) : 0)
         let power = (input.x * input.x + input.y * input.y) * 0.5

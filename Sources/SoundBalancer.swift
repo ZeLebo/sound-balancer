@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import SwiftUI
 
 private enum MenuBarAdjustment {
@@ -29,18 +30,36 @@ private final class Balancer: ObservableObject {
     @Published private(set) var scope: AudioScope
     @Published private(set) var status = localized("Waiting")
     @Published private(set) var meter: AudioLevels?
+    @Published private(set) var spectrum: [Double] = []
     @Published private(set) var adjustment: MenuBarAdjustment = .neutral
+    @Published private(set) var presets: PresetLibrary
+
+    private final class RouteSlot {
+        let route: Route
+        let request = UUID()
+        var processing: ProcessingSettings
+        var routing: AudioRouting?
+        var startup: Task<Void, Never>?
+        var failure: String?
+        var retryAt = Date.distantPast
+
+        init(route: Route, processing: ProcessingSettings) {
+            self.route = route
+            self.processing = processing
+        }
+
+        deinit { startup?.cancel() }
+    }
 
     private let defaults = UserDefaults.standard
     private var smoothedChange: Float = 0
-    private var routing: AudioRouting?
-    private var route: Route?
-    private var startup: Task<Void, Never>?
-    private var attempt: UUID?
-    private var retryAt = Date.distantPast
+    private var showingSpectrum = false
+    private var slots: [String: RouteSlot] = [:]
+    private var routeFailure: String?
 
     init() {
         let prefs = UserDefaults.standard
+        presets = prefs.data(forKey: "presets").flatMap { try? JSONDecoder().decode(PresetLibrary.self, from: $0) } ?? PresetLibrary()
         selected = prefs.data(forKey: "selectedApps").flatMap { try? JSONDecoder().decode([SelectedApp].self, from: $0) } ?? []
         let saved = prefs.data(forKey: "settings").flatMap { try? JSONDecoder().decode(AudioSettings.self, from: $0) }
         settings = saved.flatMap { $0.valid ? $0 : nil } ?? AudioPreset.general.apply(to: AudioSettings())
@@ -90,43 +109,147 @@ private final class Balancer: ObservableObject {
         guard newSettings.valid, newSettings != settings else { return }
         settings = newSettings
         defaults.set(try? JSONEncoder().encode(newSettings), forKey: "settings")
-        routing?.configure(newSettings)
+        refreshImmediately()
+    }
+
+    func setDefaultDynamics(_ enabled: Bool) {
+        presets.defaultDynamicsEnabled = enabled
+        savePresets()
+    }
+
+    func setDefaultEqualizer(_ eq: EqualizerSettings?) {
+        guard eq?.valid ?? true else { return }
+        presets.defaultEqualizer = eq
+        savePresets()
+    }
+
+    func choose(_ choice: PresetChoice, for app: SelectedApp, equalizer: Bool) {
+        var selection = presets.apps[app.id] ?? AppPresets()
+        if equalizer {
+            selection.equalizer = choice
+        } else {
+            selection.dynamics = choice
+        }
+        presets.apps[app.id] = selection
+        savePresets()
+    }
+
+    func saveDynamics(_ name: String, settings: AudioSettings) {
+        guard settings.valid else { return }
+        presets.dynamics.append(SavedPreset(name: name, value: settings))
+        savePresets()
+    }
+
+    func saveEqualizer(_ name: String, settings: EqualizerSettings) {
+        guard settings.valid else { return }
+        presets.equalizers.append(SavedPreset(name: name, value: settings))
+        savePresets()
+    }
+
+    private func savePresets() {
+        defaults.set(try? JSONEncoder().encode(presets), forKey: "presets")
         refreshImmediately()
     }
 
     private func refreshImmediately() {
-        retryAt = .distantPast
+        for slot in slots.values { slot.retryAt = .distantPast }
         refresh()
     }
 
     private func refresh() {
         do {
-            let desiredRoute = enabled ? try Route.find(for: selected, scope: scope) : nil
-            if desiredRoute != route {
-                resetRoute()
-                route = desiredRoute
-                retryAt = .distantPast
+            var desired: [String: (Route, ProcessingSettings)] = [:]
+            let systemID = ""
+            if enabled && scope == .system {
+                let processing = presets.resolve(AppPresets(), defaults: settings)
+                if !processing.isBypassed, let route = try Route.find(for: [], scope: .system) {
+                    desired[systemID] = (route, processing)
+                }
+            } else if enabled {
+                var claimed = Set<AudioObjectID>()
+                for app in selected {
+                    let processing = presets.resolve(presets.apps[app.id] ?? AppPresets(), defaults: settings)
+                    if !processing.isBypassed, let route = try Route.find(for: [app]) {
+                        let processes = route.processes.filter { claimed.insert($0).inserted }
+                        if !processes.isEmpty {
+                            desired[app.id] = (
+                                Route(scope: route.scope, processes: processes, output: route.output, rate: route.rate),
+                                processing
+                            )
+                        }
+                    }
+                }
             }
-            guard let route = desiredRoute else {
-                status = !enabled ? localized("Pause") : selected.isEmpty ? localized("Add an app to get started") : localized("Waiting for an audio process")
-                return
+
+            routeFailure = nil
+            for key in Array(slots.keys) where slots[key]?.route != desired[key]?.0 {
+                slots.removeValue(forKey: key)
             }
-            if routing == nil, startup == nil, Date() >= retryAt {
-                start(route)
+            for (key, (route, processing)) in desired {
+                let slot = slots[key] ?? RouteSlot(route: route, processing: processing)
+                slots[key] = slot
+                if slot.processing != processing {
+                    slot.processing = processing
+                    slot.routing?.configure(processing)
+                }
+                if slot.routing == nil, slot.startup == nil, Date() >= slot.retryAt {
+                    start(key, slot: slot)
+                }
             }
             refreshMeter()
         } catch {
-            resetRoute()
-            status = error.localizedDescription
+            slots.removeAll()
+            routeFailure = error.localizedDescription
+            refreshMeter()
         }
     }
 
+    func showSpectrum(_ visible: Bool) {
+        guard showingSpectrum != visible else { return }
+        showingSpectrum = visible
+        for slot in slots.values { slot.routing?.setSpectrumEnabled(visible) }
+        if !visible { spectrum = [] }
+    }
+
     private func refreshMeter() {
-        guard let routing else { return }
-        let levels = routing.levels
+        let active = slots.values.compactMap { $0.routing?.levels }
+        let levels = AudioLevels.combined(active)
         if meter != levels { meter = levels }
-        updateAdjustment(levels.change)
-        let nextStatus = levels.hasSignal ? localized("Processing audio") : localized("Connected · no signal")
+        if showingSpectrum {
+            var powers = Array(repeating: Float.zero, count: EqualizerSettings.frequencies.count)
+            if levels?.hasSignal == true {
+                for slot in slots.values {
+                    for (index, power) in (slot.routing?.spectrumPowers ?? []).enumerated() {
+                        powers[index] += power
+                    }
+                }
+            }
+            let normalized = powers.map { power in
+                Double(min(1, max(0, (10 * log10(max(power, 1e-12)) + 75) / 75)))
+            }
+            if spectrum != normalized { spectrum = normalized }
+        }
+        updateAdjustment(levels?.change)
+        let nextStatus: String
+        if !enabled {
+            nextStatus = localized("Pause")
+        } else if let routeFailure {
+            nextStatus = routeFailure
+        } else if let levels {
+            nextStatus = levels.hasSignal ? localized("Processing audio") : localized("Connected · no signal")
+        } else if slots.values.contains(where: { $0.startup != nil }) {
+            nextStatus = localized("Connecting to Core Audio")
+        } else if let failure = slots.values.compactMap(\.failure).first {
+            nextStatus = failure
+        } else if scope == .selected && selected.isEmpty {
+            nextStatus = localized("Add an app to get started")
+        } else if scope == .system || selected.allSatisfy({
+            presets.resolve(presets.apps[$0.id] ?? AppPresets(), defaults: settings).isBypassed
+        }) {
+            nextStatus = localized("No processing")
+        } else {
+            nextStatus = localized("Waiting for an audio process")
+        }
         if status != nextStatus { status = nextStatus }
     }
 
@@ -143,41 +266,31 @@ private final class Balancer: ObservableObject {
         if adjustment != next { adjustment = next }
     }
 
-    private func resetRoute() {
-        startup?.cancel()
-        startup = nil
-        attempt = nil
-        routing = nil
-        route = nil
-        meter = nil
-        updateAdjustment(nil)
-    }
-
-    private func start(_ route: Route) {
-        let request = UUID()
-        attempt = request
-        status = localized("Connecting to Core Audio")
-        let initialSettings = settings
-        startup = Task.detached { [weak self] in
+    private func start(_ key: String, slot: RouteSlot) {
+        let route = slot.route
+        let request = slot.request
+        let initial = slot.processing
+        slot.startup = Task.detached { [weak self] in
             // Core Audio can wait for the system consent dialog during IOProc creation.
-            let result = Result { try AudioRouting(route: route, settings: initialSettings) }
-            await self?.finish(result, request: request, initialSettings: initialSettings)
+            let result = Result { try AudioRouting(route: route, settings: initial) }
+            await self?.finish(result, key: key, request: request, initial: initial)
         }
     }
 
-    private func finish(_ result: Result<AudioRouting, any Error>, request: UUID, initialSettings: AudioSettings) {
-        guard attempt == request else { return }
-        startup = nil
-        attempt = nil
+    private func finish(_ result: Result<AudioRouting, any Error>, key: String, request: UUID, initial: ProcessingSettings) {
+        guard let slot = slots[key], slot.request == request else { return }
+        slot.startup = nil
         switch result {
         case .success(let routing):
-            if settings != initialSettings { routing.configure(settings) }
-            self.routing = routing
-            refresh()
+            if slot.processing != initial { routing.configure(slot.processing) }
+            routing.setSpectrumEnabled(showingSpectrum)
+            slot.routing = routing
+            slot.failure = nil
         case .failure(let error):
-            retryAt = Date().addingTimeInterval(4)
-            status = error.localizedDescription
+            slot.retryAt = Date().addingTimeInterval(4)
+            slot.failure = error.localizedDescription
         }
+        refreshMeter()
     }
 }
 
@@ -196,24 +309,26 @@ struct SoundBalancer: App {
     }
 }
 
-private struct AudioScopePicker: NSViewRepresentable {
-    @Binding var scope: AudioScope
+private struct MenuSegmentPicker: NSViewRepresentable {
+    let labels: [String]
+    let accessibilityTitle: String
+    @Binding var selection: Int
 
     func makeNSView(context: Context) -> NSSegmentedControl {
         let control = NSSegmentedControl(
-            labels: [localized("Selected apps"), localized("System audio")],
+            labels: labels,
             trackingMode: .selectOne,
             target: context.coordinator,
-            action: #selector(Coordinator.changeScope(_:))
+            action: #selector(Coordinator.selectSegment(_:))
         )
         control.segmentDistribution = .fillEqually
-        control.setAccessibilityLabel(localized("Audio source"))
+        control.setAccessibilityLabel(accessibilityTitle)
         return control
     }
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.scope = $scope
-        control.selectedSegment = scope == .selected ? 0 : 1
+        context.coordinator.selection = $selection
+        control.selectedSegment = selection
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
@@ -222,17 +337,49 @@ private struct AudioScopePicker: NSViewRepresentable {
         return CGSize(width: width, height: intrinsic.height)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(scope: $scope) }
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
 
     final class Coordinator: NSObject {
-        var scope: Binding<AudioScope>
+        var selection: Binding<Int>
 
-        init(scope: Binding<AudioScope>) {
-            self.scope = scope
+        init(selection: Binding<Int>) {
+            self.selection = selection
         }
 
-        @MainActor @objc func changeScope(_ sender: NSSegmentedControl) {
-            scope.wrappedValue = sender.selectedSegment == 0 ? .selected : .system
+        @MainActor @objc func selectSegment(_ sender: NSSegmentedControl) {
+            guard sender.selectedSegment >= 0 else { return }
+            selection.wrappedValue = sender.selectedSegment
+        }
+    }
+}
+
+private struct VerticalGainSlider: NSViewRepresentable {
+    let label: String
+    @Binding var gain: Double
+
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NSSlider(value: gain, minValue: -12, maxValue: 12,
+                              target: context.coordinator, action: #selector(Coordinator.changeGain(_:)))
+        slider.isVertical = true
+        slider.isContinuous = true
+        slider.setAccessibilityLabel(label)
+        return slider
+    }
+
+    func updateNSView(_ slider: NSSlider, context: Context) {
+        context.coordinator.gain = $gain
+        slider.doubleValue = gain
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(gain: $gain) }
+
+    final class Coordinator: NSObject {
+        var gain: Binding<Double>
+
+        init(gain: Binding<Double>) { self.gain = gain }
+
+        @MainActor @objc func changeGain(_ sender: NSSlider) {
+            gain.wrappedValue = sender.doubleValue.rounded()
         }
     }
 }
@@ -240,6 +387,11 @@ private struct AudioScopePicker: NSViewRepresentable {
 @MainActor
 private final class MenuEditor: ObservableObject {
     @Published var draft = AudioPreset.general.apply(to: AudioSettings())
+    @Published var equalizer = false
+    @Published var eqDraft = EqualizerSettings()
+    @Published var eqEnabled = false
+    @Published var saving = false
+    @Published var presetName = ""
     @Published var adding = false
     @Published var query = ""
     @Published var candidates: [SelectedApp] = []
@@ -263,48 +415,33 @@ private struct BalancerMenu: View {
             HStack {
                 Text(localized("Processing")).font(.subheadline.bold())
                 Spacer()
-                Menu(currentPreset.map { localized($0.rawValue) } ?? localized("Custom")) {
-                    ForEach(AudioPreset.allCases, id: \.self) { preset in
-                        Button {
-                            balancer.apply(preset.apply(to: balancer.settings))
-                            editor.draft = preset.apply(to: editor.draft)
-                        } label: {
-                            if currentPreset == preset {
-                                Label(localized(preset.rawValue), systemImage: "checkmark")
-                            } else {
-                                Text(localized(preset.rawValue))
-                            }
-                        }
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .accessibilityLabel(localized("Processing preset"))
-                .accessibilityValue(currentPreset.map { localized($0.rawValue) } ?? localized("Custom"))
+                processingPresets
             }
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
-                slider(localized("Range, dB"), value: $editor.draft.range, bounds: 3...12)
-                slider(localized("Attack, ms"), value: $editor.draft.attack, bounds: 5...2000, time: true)
-                slider(localized("Hold, ms"), value: $editor.draft.hold, bounds: 0...10000, time: true)
-                slider(localized("Release, ms"), value: $editor.draft.release, bounds: 50...10000, time: true)
-                GridRow {
-                    Text(localized("Minimum RMS, dBFS")).gridCellColumns(2)
-                    field(localized("Minimum RMS, dBFS"), value: $editor.draft.minimum, bounds: -60...0)
-                }
-                GridRow {
-                    Text(localized("Maximum RMS, dBFS")).gridCellColumns(2)
-                    field(localized("Maximum RMS, dBFS"), value: $editor.draft.maximum, bounds: -60...0)
-                }
+            MenuSegmentPicker(
+                labels: [localized("Dynamics"), localized("Equalizer")],
+                accessibilityTitle: localized("Processing"),
+                selection: Binding(get: { editor.equalizer ? 1 : 0 }, set: { editor.equalizer = $0 == 1 })
+            )
+            .onChange(of: editor.equalizer) {
+                editor.saving = false
+                balancer.showSpectrum(editor.equalizer)
             }
-            if !editor.draft.valid {
-                Text(localized("Use values within the allowed range. The minimum must be below the maximum."))
-                    .font(.caption).foregroundStyle(.red)
+            if editor.equalizer {
+                equalizerControls
+            } else {
+                dynamicsControls
             }
+            presetSavingControls
+
             Divider()
-            AudioScopePicker(scope: Binding(get: { balancer.scope }, set: {
-                editor.adding = false
-                balancer.setScope($0)
-            }))
+            MenuSegmentPicker(
+                labels: [localized("Selected apps"), localized("System audio")],
+                accessibilityTitle: localized("Audio source"),
+                selection: Binding(get: { balancer.scope == .selected ? 0 : 1 }, set: {
+                    editor.adding = false
+                    balancer.setScope($0 == 0 ? .selected : .system)
+                })
+            )
             if balancer.scope == .selected {
                 HStack {
                     Text(localized("Applications")).font(.subheadline.bold())
@@ -316,11 +453,22 @@ private struct BalancerMenu: View {
                     }
                 }
 
+                if !balancer.selected.isEmpty {
+                    HStack {
+                        Spacer()
+                        Text(localized("Dynamics")).frame(width: 82, alignment: .leading)
+                        Text(localized("EQ")).frame(width: 82, alignment: .leading)
+                        Color.clear.frame(width: 16, height: 1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                }
                 if balancer.selected.count > 4 {
                     ScrollView {
                         selectedRows
                     }
-                    .frame(height: 108)
+                    .frame(height: 124)
                 } else if !balancer.selected.isEmpty {
                     selectedRows
                 }
@@ -349,17 +497,178 @@ private struct BalancerMenu: View {
             HStack {
                 Button(localized("Quit")) { NSApp.terminate(nil) }
                 Spacer()
-                Button(localized("Apply")) { balancer.apply(editor.draft) }
-                    .disabled(!editor.draft.valid || editor.draft == balancer.settings)
+                Button(localized("Apply")) {
+                    if editor.equalizer {
+                        balancer.setDefaultEqualizer(editor.eqEnabled ? editor.eqDraft : nil)
+                    } else {
+                        useDefaultDynamics(editor.draft)
+                    }
+                }
+                .disabled(!validDraft || !hasDraftChanges)
             }
         }
         .padding(14)
         .frame(width: 340)
-        .onAppear { editor.draft = balancer.settings }
+        .onAppear {
+            editor.draft = balancer.settings
+            let equalizer = balancer.presets.defaultEqualizer.flatMap { $0.valid ? $0 : nil }
+            editor.eqDraft = equalizer ?? EqualizerSettings()
+            editor.eqEnabled = equalizer != nil
+            balancer.showSpectrum(editor.equalizer)
+        }
+        .onDisappear { balancer.showSpectrum(false) }
     }
 
-    private var currentPreset: AudioPreset? {
-        AudioPreset.allCases.first { $0.apply(to: editor.draft) == editor.draft }
+    private var validDraft: Bool {
+        editor.equalizer ? editor.eqDraft.valid : editor.draft.valid
+    }
+
+    private var hasDraftChanges: Bool {
+        if editor.equalizer {
+            return (editor.eqEnabled ? editor.eqDraft : nil) != balancer.presets.defaultEqualizer
+        }
+        return editor.draft != balancer.settings
+    }
+
+    private var currentPreset: String {
+        if editor.equalizer {
+            if !editor.eqEnabled { return localized("No processing") }
+            if let preset = EqualizerPreset.allCases.first(where: { $0.settings == editor.eqDraft }) {
+                return localized(preset.rawValue)
+            }
+            return balancer.presets.equalizers.first { $0.value == editor.eqDraft }?.name ?? localized("Custom")
+        }
+        if !balancer.presets.defaultDynamicsEnabled { return localized("No processing") }
+        if let preset = AudioPreset.allCases.first(where: { $0.apply(to: editor.draft) == editor.draft }) {
+            return localized(preset.rawValue)
+        }
+        return balancer.presets.dynamics.first { $0.value == editor.draft }?.name ?? localized("Custom")
+    }
+
+    private var processingPresets: some View {
+        Menu(currentPreset) {
+            Button(localized("No processing")) {
+                if editor.equalizer {
+                    editor.eqEnabled = false
+                    balancer.setDefaultEqualizer(nil)
+                } else {
+                    balancer.setDefaultDynamics(false)
+                }
+            }
+            if editor.equalizer {
+                ForEach(EqualizerPreset.allCases, id: \.self) { preset in
+                    Button(localized(preset.rawValue)) { useDefaultEqualizer(preset.settings) }
+                }
+                ForEach(balancer.presets.equalizers) { preset in
+                    Button(preset.name) { useDefaultEqualizer(preset.value) }
+                }
+            } else {
+                ForEach(AudioPreset.allCases, id: \.self) { preset in
+                    Button(localized(preset.rawValue)) { useDefaultDynamics(preset.apply(to: balancer.settings)) }
+                }
+                ForEach(balancer.presets.dynamics) { preset in
+                    Button(preset.name) { useDefaultDynamics(preset.value) }
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .accessibilityLabel(localized("Processing preset"))
+        .accessibilityValue(currentPreset)
+    }
+
+    private func useDefaultDynamics(_ settings: AudioSettings) {
+        editor.draft = settings
+        balancer.apply(settings)
+        balancer.setDefaultDynamics(true)
+    }
+
+    private func useDefaultEqualizer(_ settings: EqualizerSettings) {
+        guard settings.valid else { return }
+        editor.eqDraft = settings
+        editor.eqEnabled = true
+        balancer.setDefaultEqualizer(settings)
+    }
+
+    private var dynamicsControls: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+            slider(localized("Range, dB"), value: $editor.draft.range, bounds: 3...12)
+            slider(localized("Attack, ms"), value: $editor.draft.attack, bounds: 5...2000, time: true)
+            slider(localized("Hold, ms"), value: $editor.draft.hold, bounds: 0...10000, time: true)
+            slider(localized("Release, ms"), value: $editor.draft.release, bounds: 50...10000, time: true)
+            GridRow {
+                Text(localized("Minimum RMS, dBFS")).gridCellColumns(2)
+                field(localized("Minimum RMS, dBFS"), value: $editor.draft.minimum, bounds: -60...0)
+            }
+            GridRow {
+                Text(localized("Maximum RMS, dBFS")).gridCellColumns(2)
+                field(localized("Maximum RMS, dBFS"), value: $editor.draft.maximum, bounds: -60...0)
+            }
+        }
+    }
+
+    private var equalizerControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(localized("Output spectrum")).font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .bottom, spacing: 8) {
+                ForEach(EqualizerSettings.frequencies.indices, id: \.self) { index in
+                    let frequency = Int(EqualizerSettings.frequencies[index])
+                    let label = frequency < 1000
+                        ? String(format: localized("%@ Hz"), frequency.formatted())
+                        : String(format: localized("%@ kHz"), (frequency / 1000).formatted())
+                    let gain = Binding(get: { editor.eqDraft.gains[index] }, set: {
+                        editor.eqDraft.gains[index] = $0
+                        editor.eqEnabled = true
+                    })
+                    let level = balancer.spectrum.indices.contains(index) ? balancer.spectrum[index] : 0
+                    VStack(spacing: 6) {
+                        ZStack(alignment: .bottom) {
+                            RoundedRectangle(cornerRadius: 6).fill(.secondary.opacity(0.10))
+                            RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.32))
+                                .frame(height: 108 * level)
+                                .animation(.linear(duration: 0.125), value: level)
+                            VerticalGainSlider(label: label, gain: gain)
+                                .frame(width: 22, height: 104)
+                                .frame(maxHeight: .infinity, alignment: .center)
+                        }
+                        .frame(height: 108)
+                        Text(label).font(.caption).lineLimit(1)
+                        field(label, value: gain, bounds: -12...12, width: 43)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private var presetSavingControls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !validDraft {
+                Text(editor.equalizer ? localized("Use EQ gains between −12 and +12 dB.")
+                     : localized("Use values within the allowed range. The minimum must be below the maximum."))
+                    .font(.caption).foregroundStyle(.red)
+            }
+            if editor.saving {
+                let name = editor.presetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let names = editor.equalizer ? balancer.presets.equalizers.map(\.name) : balancer.presets.dynamics.map(\.name)
+                HStack {
+                    TextField(localized("Preset name"), text: $editor.presetName)
+                    Button(localized("Save")) {
+                        if editor.equalizer { balancer.saveEqualizer(name, settings: editor.eqDraft) }
+                        else { balancer.saveDynamics(name, settings: editor.draft) }
+                        editor.saving = false
+                    }
+                    .disabled(!validDraft || name.isEmpty || name.count > 60
+                              || names.contains { $0.localizedCaseInsensitiveCompare(name) == .orderedSame })
+                    Button(localized("Cancel")) { editor.saving = false }
+                }
+            } else {
+                Button(localized("Save as preset…")) {
+                    editor.presetName = ""
+                    editor.saving = true
+                }
+                .disabled(!validDraft)
+            }
+        }
     }
 
     private var liveLevels: some View {
@@ -406,6 +715,8 @@ private struct BalancerMenu: View {
                 HStack {
                     appLabel(app)
                     Spacer()
+                    appPresetMenu(app, equalizer: false)
+                    appPresetMenu(app, equalizer: true)
                     Button {
                         balancer.remove(app)
                     } label: {
@@ -414,8 +725,62 @@ private struct BalancerMenu: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel(String(format: localized("Remove %@"), app.name))
                 }
-                .frame(height: 24)
+                .frame(height: 28)
             }
+        }
+    }
+
+    private func appPresetMenu(_ app: SelectedApp, equalizer: Bool) -> some View {
+        let selection = balancer.presets.apps[app.id] ?? AppPresets()
+        let choice = equalizer ? selection.equalizer : selection.dynamics
+        let stage = localized(equalizer ? "EQ" : "Dynamics")
+        let title = appPresetTitle(choice, equalizer: equalizer)
+        return Menu {
+            appPresetOption(localized("Default"), choice: .inherited, current: choice, app: app, equalizer: equalizer)
+            appPresetOption(localized("No processing"), choice: .off, current: choice, app: app, equalizer: equalizer)
+            if equalizer {
+                ForEach(EqualizerPreset.allCases, id: \.self) { preset in
+                    appPresetOption(localized(preset.rawValue), choice: .builtIn(preset.rawValue), current: choice, app: app, equalizer: true)
+                }
+                ForEach(balancer.presets.equalizers) { preset in
+                    appPresetOption(preset.name, choice: .saved(preset.id), current: choice, app: app, equalizer: true)
+                }
+            } else {
+                ForEach(AudioPreset.allCases, id: \.self) { preset in
+                    appPresetOption(localized(preset.rawValue), choice: .builtIn(preset.rawValue), current: choice, app: app, equalizer: false)
+                }
+                ForEach(balancer.presets.dynamics) { preset in
+                    appPresetOption(preset.name, choice: .saved(preset.id), current: choice, app: app, equalizer: false)
+                }
+            }
+        } label: {
+            Text(title).font(.caption).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: 82, alignment: .leading)
+        .help("\(stage) · \(title)")
+        .accessibilityLabel("\(app.name) · \(stage)")
+        .accessibilityValue(title)
+    }
+
+    private func appPresetTitle(_ choice: PresetChoice, equalizer: Bool) -> String {
+        switch choice {
+        case .inherited: localized("Default")
+        case .off: localized("Off")
+        case .builtIn(let name): localized(name)
+        case .saved(let id):
+            (equalizer ? balancer.presets.equalizers.first { $0.id == id }?.name
+                       : balancer.presets.dynamics.first { $0.id == id }?.name) ?? localized("Off")
+        }
+    }
+
+    private func appPresetOption(_ title: String, choice: PresetChoice, current: PresetChoice,
+                                 app: SelectedApp, equalizer: Bool) -> some View {
+        Button {
+            balancer.choose(choice, for: app, equalizer: equalizer)
+        } label: {
+            if choice == current { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
         }
     }
 
@@ -439,11 +804,11 @@ private struct BalancerMenu: View {
         }
     }
 
-    private func field(_ label: String, value: Binding<Double>, bounds: ClosedRange<Int>) -> some View {
+    private func field(_ label: String, value: Binding<Double>, bounds: ClosedRange<Int>, width: CGFloat = 62) -> some View {
         TextField(label, value: value, format: .number.grouping(.never))
             .labelsHidden()
             .multilineTextAlignment(.trailing)
-            .frame(width: 62)
+            .frame(width: width)
             .help(String(format: localized("Allowed range %@–%@"), bounds.lowerBound.formatted(), bounds.upperBound.formatted()))
     }
 
