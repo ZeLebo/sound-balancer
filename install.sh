@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=v0.2.3
+version=v1.0.0
 archive="Sound-Balancer-$version-macos-universal.zip"
 release="https://github.com/ZeLebo/sound-balancer/releases/download/$version"
 apps="$HOME/Applications"

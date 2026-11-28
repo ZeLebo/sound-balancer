@@ -2,67 +2,70 @@
 
 English · [Русский](README.ru.md)
 
-Sound Balancer is a macOS menu bar app that levels audio from selected apps or the whole system. It can lift quiet dialogue after a loud scene, smooth out music, or reduce sudden spikes in games.
+Level quiet dialogue, soften loud scenes, or equalize music from the macOS menu bar. Give each app its own dynamics and EQ presets, or use one set of controls for the whole system. Audio is processed locally.
 
-| Audio processing | App picker |
+[Download v1.0.0](https://github.com/ZeLebo/sound-balancer/releases/tag/v1.0.0) · [Install](#install) · [Quick start](#quick-start)
+
+| Dynamics and per-app presets | Five-band EQ with live spectrum |
 | --- | --- |
-| ![Sound Balancer menu with a preset and four sliders](docs/menu.png) | ![App picker and search field](docs/app-picker.png) |
+| [![Dynamics settings, level meters, and separate preset menus beside each app](docs/menu.png)](docs/menu.png) | [![Vertical EQ controls over five live output spectrum bands](docs/equalizer.png)](docs/equalizer.png) |
+
+Screenshots show the menu with example sources and levels.
 
 ## Install
 
-Requires macOS 15 or later. The universal build supports Apple Silicon and Intel.
-
-[Download the ZIP and checksum](https://github.com/ZeLebo/sound-balancer/releases/latest)
-
-Install to `~/Applications` without `sudo`. The script checks the ZIP's SHA-256 and verifies the app's code signature. [Read the installer before running it](https://github.com/ZeLebo/sound-balancer/blob/v0.2.3/install.sh).
+Requires **macOS 15 or later**. The universal app supports Apple Silicon and Intel. Download the ZIP from the [latest release](https://github.com/ZeLebo/sound-balancer/releases/latest), or install to `~/Applications` without `sudo` using the [installer](https://github.com/ZeLebo/sound-balancer/blob/v1.0.0/install.sh). It verifies the ZIP's SHA-256 and the app's code signature.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v1.0.0/install.sh | sh
 ```
 
-Open Sound Balancer from `~/Applications`. macOS asks for permission when the app first captures audio. The public build is ad hoc signed. Apple notarization is unavailable for that signature. For a ZIP downloaded through a browser, macOS may require first-launch approval in Privacy & Security. It may also ask for audio capture permission again after an update. [How macOS checks downloaded apps](https://support.apple.com/102445)
+Open Sound Balancer from `~/Applications` and grant audio recording access when macOS asks. The public build is signed ad hoc and has no Apple notarization. macOS may require first-launch approval for a ZIP downloaded through a browser and may ask for capture permission again after an update. [How macOS checks downloaded apps](https://support.apple.com/102445)
 
 ### Uninstall
 
-Quit Sound Balancer from its menu. This command moves the copy in `~/Applications` to the Trash and keeps your preferences.
+Quit Sound Balancer from the menu bar. The command moves the app to the Trash and keeps your preferences.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v1.0.0/install.sh | sh -s -- uninstall
 ```
 
-## Use Sound Balancer
+## Quick start
 
-1. Click the waveform icon in the menu bar.
-2. Choose **Selected apps** and add sources by name or `.app` path. Choose **System audio** to process all audio without maintaining a list.
-3. Start playback and choose a preset. The live meters show input and output in dBFS RMS, plus the difference in dB.
+1. Click the waveform in the menu bar. Choose **Selected apps** and [add your sources](docs/app-picker.png), or choose **System audio** to process the full mix.
+2. In **Selected apps**, choose **Dynamics** and **EQ** separately beside each app. **Default** follows the settings in the main panel.
+3. To create a preset, adjust the sliders in the **Dynamics** or **Equalizer** tab, then choose **Save as preset…**. The name appears in the corresponding app menu. Use **Apply** to update the main settings.
 
-Core Audio combines the sources in the selected mode into one stereo mix. One gain control applies to that mix, so music and voices on a call both affect the measured level. To level music on its own during a call, use **Selected apps** and keep the meeting app outside the list. Processing happens in memory, and the result plays through the system output. **Pause** restores the original playback. [Apple's process tap documentation](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
+| To… | Dynamics | EQ |
+| --- | --- | --- |
+| Level movie dialogue | Movies / YouTube | No processing |
+| Change the tone of music | No processing | Bass boost |
+| Level and equalize speech | General | Voice clarity |
+| Pass an app's sound through | No processing | No processing |
 
-The menu bar icon shows + when audio is boosted and − when it is reduced. A crossed-out waveform indicates pause.
+The input and output meters show **dBFS RMS**. **Change** is their difference in dB. The EQ tab shows the output spectrum behind the faders. The menu bar icon shows **+** when sound is boosted, **−** when it is reduced, and a crossed-out waveform when paused. **Pause** restores original playback.
 
-The interface follows the macOS app language. English and Russian are available.
+## Audio controls
 
-### Presets
+**Dynamics** levels steady audio and limits sample peaks to −1 dBFS. The default target is −24 to −16 dBFS RMS. Short transitions can fall outside that range.
 
 | Preset | Dynamic range | Attack | Hold | Release |
 | --- | ---: | ---: | ---: | ---: |
-| General | 8 dB | 60 ms | 30 ms | 100 ms |
+| General (default) | 8 dB | 60 ms | 30 ms | 100 ms |
 | Movies / YouTube | 6 dB | 15 ms | 20 ms | 50 ms |
 | Music | 10 dB | 90 ms | 100 ms | 550 ms |
 | Games | 8 dB | 10 ms | 50 ms | 110 ms |
 
-**General** is the default for new setups. It works for mixed speech and music, with slower attenuation for beats and quick recovery for quiet dialogue. **Movies / YouTube** recovers gain faster for quiet dialogue. **Music** preserves more dynamics and smooths gain changes around beats. **Games** attenuates sudden effects faster. Presets take effect immediately. To change individual settings, use the sliders or number fields and click **Apply**.
+**Equalizer** has vertical faders at 100 Hz, 300 Hz, 1 kHz, 3 kHz, and 8 kHz. Each band adjusts from −12 to +12 dB. With dynamics off, EQ boosts reserve fixed playback headroom.
 
-The dynamic range setting determines how tightly a 36 dB input spread is compressed. The default target for steady audio is −24 to −16 dBFS RMS, within the available gain. Brief transitions can leave that range. A separate limiter caps sample peaks at −1 dBFS.
+Selected apps are processed independently. **System audio** applies one set of controls to the stereo mix. Core Audio process taps capture outgoing audio for in-memory processing and playback through the system output. The menu follows the app language on macOS and supports English and Russian. [Apple's process tap documentation](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
 
-## Build and test
+## Build from source
 
-Install Xcode Command Line Tools with Swift 6.
+Install Xcode Command Line Tools with Swift 6, then run:
 
 ```sh
 ./package.sh
-swiftc -O -module-cache-path .build/modules Sources/Leveler.swift Tests/LevelerChecks.swift -o .build/leveler-checks
-.build/leveler-checks
 ```
 
-`package.sh` puts the universal ZIP and checksum in `dist/release/` and the ad hoc app in `dist/public/`. To build with your own signing identity, run `SIGNING_IDENTITY='certificate name' ./build.sh`. Keep the same bundle ID and signing key for updates that should retain the app's identity. [How macOS identifies signed code](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+The app is in `dist/public/`, and the ZIP and checksum are in `dist/release/`. To build with your own signing identity, run `SIGNING_IDENTITY='certificate name' ./build.sh`. [How macOS identifies signed code](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
