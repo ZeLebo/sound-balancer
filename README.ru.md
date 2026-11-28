@@ -14,10 +14,10 @@
 
 [Скачать ZIP и контрольную сумму](https://github.com/ZeLebo/sound-balancer/releases/latest)
 
-Установка в `~/Applications` без `sudo`. Скрипт сверяет SHA-256 архива и проверяет подпись приложения. Его можно [прочитать перед запуском](https://github.com/ZeLebo/sound-balancer/blob/v0.2.2/install.sh).
+Установка в `~/Applications` без `sudo`. Скрипт сверяет SHA-256 архива и проверяет подпись приложения. Его можно [прочитать перед запуском](https://github.com/ZeLebo/sound-balancer/blob/v0.2.3/install.sh).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh
 ```
 
 Откройте Sound Balancer из `~/Applications`. При первом захвате macOS предложит разрешить запись системного аудио. Публичный ZIP имеет ad-hoc-подпись и не нотарифицирован Apple. Для ZIP, скачанного через браузер, macOS может запросить подтверждение запуска в «Конфиденциальность и безопасность». При обновлении ad-hoc-сборки запрос на захват может появиться снова. [Как macOS проверяет загруженные приложения](https://support.apple.com/102445)
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/instal
 Выйдите из Sound Balancer через его меню. Команда перемещает приложение из `~/Applications` в Корзину и сохраняет настройки.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh -s -- uninstall
 ```
 
 ## Использование

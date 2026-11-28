@@ -161,9 +161,42 @@ struct AudioLevels: Equatable {
     var change: Float? { min(input, output) > -110 ? output - input : nil }
 }
 
+struct TapStreamFormat {
+    enum Error: LocalizedError {
+        case unsupportedPCM
+        case mismatchedSampleRates
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedPCM: localized("The audio device format is unsupported")
+            case .mismatchedSampleRates: localized("The audio tap and system output have different sample rates")
+            }
+        }
+    }
+
+    let channels: Int
+    let sampleRate: Double
+
+    init(input: AudioStreamBasicDescription, outputs: [AudioStreamBasicDescription]) throws {
+        guard (1...2).contains(input.mChannelsPerFrame), !outputs.isEmpty,
+              ([input] + outputs).allSatisfy({
+                  $0.mFormatID == kAudioFormatLinearPCM && $0.mBitsPerChannel == 32
+                      && $0.mFormatFlags & kAudioFormatFlagIsFloat != 0
+                      && $0.mChannelsPerFrame > 0 && $0.mBytesPerFrame == 4 * $0.mChannelsPerFrame
+                      && (8_000...384_000).contains($0.mSampleRate)
+              }) else { throw Error.unsupportedPCM }
+        guard outputs.allSatisfy({ abs($0.mSampleRate - input.mSampleRate) < 1 }) else {
+            throw Error.mismatchedSampleRates
+        }
+        channels = Int(input.mChannelsPerFrame)
+        sampleRate = input.mSampleRate
+    }
+}
+
 private final class Renderer: @unchecked Sendable {
     let levels = Atomic<UInt64>(0)
     private let tapIndex: Int
+    private let inputChannels: Int
     private let outputLayout: [Int]
     private let leveler: Leveler
     private let pendingSettings = Mutex<AudioSettings?>(nil)
@@ -172,11 +205,12 @@ private final class Renderer: @unchecked Sendable {
     private var outputPower = 0.0
     private var framesMeasured = 0
 
-    init(tapIndex: Int, outputLayout: [Int], rate: Double, settings: AudioSettings) {
+    init(tapIndex: Int, outputLayout: [Int], format: TapStreamFormat, settings: AudioSettings) {
         self.tapIndex = tapIndex
+        inputChannels = format.channels
         self.outputLayout = outputLayout
-        leveler = Leveler(rate: rate, settings: settings)
-        meterFrames = Int(rate / 8)
+        leveler = Leveler(rate: format.sampleRate, settings: settings)
+        meterFrames = Int(format.sampleRate / 8)
     }
 
     func render(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
@@ -192,7 +226,7 @@ private final class Renderer: @unchecked Sendable {
         }
 
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        guard inputs.indices.contains(tapIndex), inputs[tapIndex].mNumberChannels == 2,
+        guard inputs.indices.contains(tapIndex), inputs[tapIndex].mNumberChannels == inputChannels,
               let source = inputs[tapIndex].mData?.assumingMemoryBound(to: Float.self),
               !outputs.isEmpty, outputs[0].mNumberChannels == outputLayout[0],
               let first = outputs[0].mData?.assumingMemoryBound(to: Float.self) else {
@@ -201,7 +235,8 @@ private final class Renderer: @unchecked Sendable {
         }
 
         let width = outputLayout[0]
-        var frames = min(Int(inputs[tapIndex].mDataByteSize) / 8, Int(outputs[0].mDataByteSize) / (4 * width))
+        let inputStride = MemoryLayout<Float>.stride * inputChannels
+        var frames = min(Int(inputs[tapIndex].mDataByteSize) / inputStride, Int(outputs[0].mDataByteSize) / (4 * width))
         var second: UnsafeMutablePointer<Float>?
         if width == 1, outputLayout.count > 1, outputs.count > 1, outputs[1].mNumberChannels == 1 {
             second = outputs[1].mData?.assumingMemoryBound(to: Float.self)
@@ -209,8 +244,9 @@ private final class Renderer: @unchecked Sendable {
         }
 
         for frame in 0..<frames {
-            let left = source[frame * 2]
-            let right = source[frame * 2 + 1]
+            let start = frame * inputChannels
+            let left = source[start]
+            let right = source[start + inputChannels - 1]
             let sample = leveler.process(left, right)
             if width > 1 {
                 first[frame * width] = sample.x
@@ -282,12 +318,28 @@ final class AudioRouting: @unchecked Sendable {
         guard let outputUID = string(route.output, kAudioDevicePropertyDeviceUID) else {
             throw AudioFailure("Could not identify the system output")
         }
-        let physicalInputs = try list(route.output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
-
         let description = switch route.scope {
         case .selected: CATapDescription(stereoMixdownOfProcesses: route.processes)
         case .system: CATapDescription(stereoGlobalTapButExcludeProcesses: route.processes)
         }
+        do {
+            try connect(description, route: route, outputUID: outputUID, settings: settings)
+        } catch TapStreamFormat.Error.mismatchedSampleRates {
+            // A device-stream tap follows the output format when the stereo mix is on a different clock.
+            stop()
+            let outputStreams = try list(route.output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
+            guard outputStreams.count == 1 else { throw TapStreamFormat.Error.mismatchedSampleRates }
+            let deviceTap = switch route.scope {
+            case .selected: CATapDescription(processes: route.processes, deviceUID: outputUID, stream: 0)
+            case .system: CATapDescription(excludingProcesses: route.processes, deviceUID: outputUID, stream: 0)
+            }
+            try connect(deviceTap, route: route, outputUID: outputUID, settings: settings)
+        }
+    }
+
+    private func connect(_ description: CATapDescription, route: Route, outputUID: String, settings: AudioSettings) throws {
+        try Task.checkCancellation()
+        let physicalInputs = try list(route.output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
         description.name = "Sound Balancer"
         description.isPrivate = true
         description.muteBehavior = .mutedWhenTapped
@@ -314,18 +366,10 @@ final class AudioRouting: @unchecked Sendable {
         let outputFormats = try outputs.map {
             try property($0, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())
         }
-        guard tapFormat.mChannelsPerFrame == 2, ([tapFormat] + outputFormats).allSatisfy({
-            $0.mFormatID == kAudioFormatLinearPCM && $0.mBitsPerChannel == 32
-                && $0.mFormatFlags & kAudioFormatFlagIsFloat != 0
-                && $0.mChannelsPerFrame > 0 && $0.mBytesPerFrame == 4 * $0.mChannelsPerFrame
-                && abs($0.mSampleRate - route.rate) < 1
-        }) else {
-            throw AudioFailure("The audio device format is unsupported")
-        }
-
+        let format = try TapStreamFormat(input: tapFormat, outputs: outputFormats)
         let renderer = Renderer(
             tapIndex: tapIndex, outputLayout: outputFormats.map { Int($0.mChannelsPerFrame) },
-            rate: route.rate, settings: settings
+            format: format, settings: settings
         )
         self.renderer = renderer
         try check(AudioDeviceCreateIOProcIDWithBlock(&callback, device, nil) { _, input, _, output, _ in

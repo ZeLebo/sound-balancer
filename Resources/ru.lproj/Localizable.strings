@@ -37,6 +37,7 @@
 "Could not create the playback route" = "Создание маршрута воспроизведения";
 "The route has no tap input or system output" = "Маршрут не содержит вход tap или системный выход";
 "The audio device format is unsupported" = "Формат аудиоустройства не поддерживается";
+"The audio tap and system output have different sample rates" = "Частоты захвата и системного выхода не совпадают";
 "Could not connect audio processing" = "Подключение обработки";
 "Core Audio did not create the audio callback" = "Core Audio не создал обработчик";
 "Could not start audio capture. Check the macOS permission" = "Запуск захвата аудио. Проверьте разрешение macOS";

@@ -14,10 +14,10 @@ Requires macOS 15 or later. The universal build supports Apple Silicon and Intel
 
 [Download the ZIP and checksum](https://github.com/ZeLebo/sound-balancer/releases/latest)
 
-Install to `~/Applications` without `sudo`. The script checks the ZIP's SHA-256 and verifies the app's code signature. [Read the installer before running it](https://github.com/ZeLebo/sound-balancer/blob/v0.2.2/install.sh).
+Install to `~/Applications` without `sudo`. The script checks the ZIP's SHA-256 and verifies the app's code signature. [Read the installer before running it](https://github.com/ZeLebo/sound-balancer/blob/v0.2.3/install.sh).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh
 ```
 
 Open Sound Balancer from `~/Applications`. macOS asks for permission when the app first captures audio. The public build is ad hoc signed. Apple notarization is unavailable for that signature. For a ZIP downloaded through a browser, macOS may require first-launch approval in Privacy & Security. It may also ask for audio capture permission again after an update. [How macOS checks downloaded apps](https://support.apple.com/102445)
@@ -27,7 +27,7 @@ Open Sound Balancer from `~/Applications`. macOS asks for permission when the ap
 Quit Sound Balancer from its menu. This command moves the copy in `~/Applications` to the Trash and keeps your preferences.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.2/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ZeLebo/sound-balancer/v0.2.3/install.sh | sh -s -- uninstall
 ```
 
 ## Use Sound Balancer
